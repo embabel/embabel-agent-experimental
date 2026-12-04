@@ -110,7 +110,9 @@ class OpenApiOperationTool(
         description = operationDescription(operation),
         inputSchema = buildInputSchema(operation, componentsSchemas),
     ).let { def ->
-        var withMeta = def
+        // The HTTP method, so a caller deciding whether a failed call may be sent again can tell a
+        // read (GET, HEAD) from a write without parsing the tool's name or description.
+        var withMeta = def.withMetadata(HTTP_METHOD_KEY, httpMethod.name)
         extractOutputSchema(operation, componentsSchemas)?.let {
             withMeta = withMeta.withMetadata(OUTPUT_SCHEMA_KEY, it)
         }
@@ -619,6 +621,14 @@ class OpenApiOperationTool(
          * content schema when available.
          */
         const val OUTPUT_SCHEMA_KEY: String = "outputSchema"
+
+        /**
+         * Metadata key for the operation's HTTP method, upper case as the
+         * spec declares it (`GET`, `POST`, ...). Present on every operation
+         * tool, so a caller can tell a safe, idempotent read (RFC 9110
+         * section 9.2) from a write before it retries a failed call.
+         */
+        const val HTTP_METHOD_KEY: String = "httpMethod"
 
         // Metadata key for the per-source named-types JSON Schema map.
         //
