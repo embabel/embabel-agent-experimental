@@ -197,7 +197,7 @@ class OpenApiOperationTool(
             // Google's `errors[].location`/`reason` naming the bad parameter,
             // which a 200-char cut used to slice off mid-field. Both the log
             // and the LLM-visible tool error get it, so the model can correct.
-            val errorBody = e.responseBodyAsString.take(2000)
+            val errorBody = e.getResponseBodyAsString(StandardCharsets.UTF_8).take(2000)
             val elapsed = "%,d".format(System.currentTimeMillis() - started)
             // The URL ACTUALLY CALLED, not the template it came from. `$baseUrl$path` reads
             // `/v3/projects/{projectKey}`, which makes a substitution failure and a genuinely bad
@@ -533,22 +533,32 @@ class OpenApiOperationTool(
         return when (httpMethod) {
             PathItem.HttpMethod.GET -> restClient.get().uri(uri)
                 .withDeclaredHeaders()
-                .retrieve().toEntity(String::class.java)
+                .retrieve().toEntity(ByteArray::class.java).decoded()
 
             PathItem.HttpMethod.DELETE -> restClient.delete().uri(uri)
                 .withDeclaredHeaders()
-                .retrieve().toEntity(String::class.java)
+                .retrieve().toEntity(ByteArray::class.java).decoded()
 
             PathItem.HttpMethod.POST -> executeWithBody(restClient.post().uri(uri).withDeclaredHeaders(), body)
             PathItem.HttpMethod.PUT -> executeWithBody(restClient.put().uri(uri).withDeclaredHeaders(), body)
             PathItem.HttpMethod.PATCH -> executeWithBody(restClient.patch().uri(uri).withDeclaredHeaders(), body)
             PathItem.HttpMethod.TRACE -> restClient.method(HttpMethod.TRACE).uri(uri)
                 .withDeclaredHeaders()
-                .retrieve().toEntity(String::class.java)
+                .retrieve().toEntity(ByteArray::class.java).decoded()
 
             else -> throw UnsupportedOperationException("HTTP method $httpMethod not supported")
         }
     }
+
+    /*
+     * The body decoded in the charset the response declares, or UTF-8 when it declares none.
+     * Reading it as a String lets Spring's converter fall back to ISO-8859-1 for a text type with
+     * no charset, which is what Google's Drive export sends for text/markdown and text/plain: every
+     * non-ASCII character then arrived doubled ('Â·' for '·'). JSON is UTF-8 by definition, and the
+     * text formats these APIs return are UTF-8 in practice, so UTF-8 is the honest default.
+     */
+    private fun ResponseEntity<ByteArray>.decoded(): ResponseEntity<String> =
+        ResponseEntity(body?.let { String(it, headers.contentType?.charset ?: StandardCharsets.UTF_8) }, headers, statusCode)
 
     private fun executeWithBody(
         spec: RestClient.RequestBodySpec,
@@ -563,7 +573,7 @@ class OpenApiOperationTool(
                     .body(objectMapper.writeValueAsString(body))
             }
         }
-        return spec.retrieve().toEntity(String::class.java)
+        return spec.retrieve().toEntity(ByteArray::class.java).decoded()
     }
 
     // True when the operation's requestBody declares
