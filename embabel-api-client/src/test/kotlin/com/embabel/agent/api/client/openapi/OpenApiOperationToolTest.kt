@@ -84,6 +84,18 @@ class OpenApiOperationToolTest {
         }
 
         @Test
+        fun `carries the operation's HTTP method in its definition metadata`() {
+            val restClient = RestClient.builder().baseUrl("https://api.example.com").build()
+            fun methodOf(method: PathItem.HttpMethod) = OpenApiOperationTool(
+                "https://api.example.com", "/pets", method, Operation().apply { operationId = "pets" }, restClient,
+            ).definition.metadata[OpenApiOperationTool.HTTP_METHOD_KEY]
+            assertEquals("GET", methodOf(PathItem.HttpMethod.GET))
+            assertEquals("HEAD", methodOf(PathItem.HttpMethod.HEAD))
+            assertEquals("POST", methodOf(PathItem.HttpMethod.POST))
+            assertEquals("DELETE", methodOf(PathItem.HttpMethod.DELETE))
+        }
+
+        @Test
         fun `uses operationId when available`() {
             val op = Operation().apply { operationId = "listPets" }
             assertEquals(
