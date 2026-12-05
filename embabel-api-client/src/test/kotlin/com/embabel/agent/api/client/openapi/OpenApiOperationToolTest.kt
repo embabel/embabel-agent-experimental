@@ -562,6 +562,52 @@ class OpenApiOperationToolTest {
         }
 
         @Test
+        fun `a file comes back whole, as base64 under its type`() {
+            val bytes = byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2D, 0xE2.toByte(), 0xE3.toByte(), 0x00, 0xFF.toByte())
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/files/f1",
+                operation = Operation().apply { operationId = "files.get" },
+            )
+            server.expect(requestTo("https://api.example.com/files/f1"))
+                .andRespond(withSuccess(bytes, MediaType.APPLICATION_PDF))
+
+            val result = tool.call("")
+            assertTrue(result is Tool.Result.Text)
+            val reply = ObjectMapper().readTree((result as Tool.Result.Text).content)
+            assertEquals("application/pdf", reply["contentType"].asText())
+            assertEquals(bytes.size, reply["bytes"].asInt())
+            assertEquals("base64", reply["encoding"].asText())
+            assertArrayEquals(bytes, java.util.Base64.getDecoder().decode(reply["base64"].asText()))
+            server.verify()
+        }
+
+        @Test
+        fun `JSON and XML are still read as text`() {
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/feed",
+                operation = Operation().apply { operationId = "feed" },
+            )
+            server.expect(requestTo("https://api.example.com/feed"))
+                .andRespond(withSuccess("<feed>é</feed>".toByteArray(Charsets.UTF_8), MediaType.parseMediaType("application/atom+xml")))
+
+            assertIsText(tool.call(""), "<feed>é</feed>")
+            server.verify()
+        }
+
+        @Test
+        fun `a vendor type that carries text stays text`() {
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/raw",
+                operation = Operation().apply { operationId = "raw" },
+            )
+            server.expect(requestTo("https://api.example.com/raw"))
+                .andRespond(withSuccess("# README — café".toByteArray(Charsets.UTF_8), MediaType.parseMediaType("application/vnd.github.raw")))
+
+            assertIsText(tool.call(""), "# README — café")
+            server.verify()
+        }
+
+        @Test
         fun `a declared charset is honoured`() {
             val (tool, server) = createToolWithMock(
                 PathItem.HttpMethod.GET, "/legacy",

@@ -37,6 +37,7 @@ import org.springframework.web.client.RestClientResponseException
 import org.springframework.web.util.UriComponentsBuilder
 import org.springframework.web.util.UriUtils
 import java.nio.charset.StandardCharsets
+import java.util.Base64
 import java.net.URI
 
 /**
@@ -557,8 +558,56 @@ class OpenApiOperationTool(
      * non-ASCII character then arrived doubled ('Â·' for '·'). JSON is UTF-8 by definition, and the
      * text formats these APIs return are UTF-8 in practice, so UTF-8 is the honest default.
      */
-    private fun ResponseEntity<ByteArray>.decoded(): ResponseEntity<String> =
-        ResponseEntity(body?.let { String(it, headers.contentType?.charset ?: StandardCharsets.UTF_8) }, headers, statusCode)
+    private fun ResponseEntity<ByteArray>.decoded(): ResponseEntity<String> {
+        val bytes = body ?: return ResponseEntity(null, headers, statusCode)
+        val type = headers.contentType
+        if (type != null && isBinary(type, bytes)) return ResponseEntity(binaryEnvelope(type, bytes), headers, statusCode)
+        return ResponseEntity(String(bytes, type?.charset ?: StandardCharsets.UTF_8), headers, statusCode)
+    }
+
+    /*
+     * A file an API hands back (a PDF, a Word document, an image) is not text in any charset, and
+     * decoding it as one destroys it. It reaches the caller as JSON naming its type and carrying the
+     * bytes in base64, so a caller that can convert the file (a document store) gets it intact, and
+     * one that cannot reads what it is instead of noise. Past MAX_BINARY_BYTES only the type and size
+     * are given, with `tooLarge`, so a very large file is said to be one rather than half-sent.
+     */
+    private fun binaryEnvelope(type: MediaType, bytes: ByteArray): String =
+        objectMapper.writeValueAsString(
+            buildMap {
+                put("contentType", "${type.type}/${type.subtype}")
+                put("bytes", bytes.size)
+                if (bytes.size > MAX_BINARY_BYTES) {
+                    put("tooLarge", true)
+                } else {
+                    put("encoding", "base64")
+                    put("base64", Base64.getEncoder().encodeToString(bytes))
+                }
+            },
+        )
+
+    /*
+     * A file is a type that names one (PDF, Office, images, audio, video, archives), or bytes that
+     * are not UTF-8 under any other type. A vendor type whose body is text, such as GitHub's raw
+     * file media type, decodes as UTF-8 and stays text.
+     */
+    private fun isBinary(type: MediaType, bytes: ByteArray): Boolean {
+        val main = type.type.lowercase()
+        val subtype = type.subtype.lowercase()
+        if (main == "text" || subtype == "json" || subtype.endsWith("+json") || subtype == "xml" || subtype.endsWith("+xml")) return false
+        if (main in FILE_TYPES || BINARY_SUBTYPES.any { subtype == it || subtype.startsWith(it) }) return true
+        return !isUtf8(bytes)
+    }
+
+    private fun isUtf8(bytes: ByteArray): Boolean = try {
+        StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes))
+        true
+    } catch (_: java.nio.charset.CharacterCodingException) {
+        false
+    }
 
     private fun executeWithBody(
         spec: RestClient.RequestBodySpec,
@@ -622,6 +671,16 @@ class OpenApiOperationTool(
         /* Percent-decodings tried when looking for a dot segment: one per decoding layer a server
          * or a proxy in front of it might apply. */
         private const val DOT_SEGMENT_DECODE_ROUNDS = 3
+
+        /** The largest file returned whole, as base64: 20 MiB, about 27 MiB once encoded. */
+        const val MAX_BINARY_BYTES = 20 * 1024 * 1024
+
+        /* Types that are files whatever their bytes look like. */
+        private val FILE_TYPES = setOf("image", "audio", "video", "font")
+        private val BINARY_SUBTYPES = listOf(
+            "pdf", "zip", "gzip", "x-tar", "octet-stream", "msword", "vnd.ms-", "vnd.openxmlformats-officedocument",
+            "vnd.oasis.opendocument", "rtf", "epub+zip",
+        )
 
         /**
          * Metadata key for the JSON Schema string describing the tool's
