@@ -547,6 +547,34 @@ class OpenApiOperationToolTest {
         }
 
         @Test
+        fun `a text body with no charset is read as UTF-8, not ISO-8859-1`() {
+            // Google Drive's export answers text/markdown with no charset; read as a String,
+            // Spring fell back to ISO-8859-1 and '·' arrived as 'Â·'.
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/files/f1/export",
+                operation = Operation().apply { operationId = "files.export" },
+            )
+            server.expect(requestTo("https://api.example.com/files/f1/export"))
+                .andRespond(withSuccess("1 Dec 2026 · @Lynda — naïve café".toByteArray(Charsets.UTF_8), MediaType.parseMediaType("text/markdown")))
+
+            assertIsText(tool.call(""), "1 Dec 2026 · @Lynda — naïve café")
+            server.verify()
+        }
+
+        @Test
+        fun `a declared charset is honoured`() {
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/legacy",
+                operation = Operation().apply { operationId = "legacy" },
+            )
+            server.expect(requestTo("https://api.example.com/legacy"))
+                .andRespond(withSuccess("café".toByteArray(Charsets.ISO_8859_1), MediaType.parseMediaType("text/plain;charset=ISO-8859-1")))
+
+            assertIsText(tool.call(""), "café")
+            server.verify()
+        }
+
+        @Test
         fun `GET with string query parameter`() {
             val (tool, server) = createToolWithMock(
                 PathItem.HttpMethod.GET, "/pets",
