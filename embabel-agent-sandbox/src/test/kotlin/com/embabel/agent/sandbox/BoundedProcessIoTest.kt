@@ -282,6 +282,21 @@ class BoundedProcessIoTest {
         }
 
         @Test
+        fun `a timed-out process that ignores SIGTERM is killed after the destroy grace`() {
+            val process = sh("trap '' TERM; exec sleep 60")
+            try {
+                val outcome = assertTimeoutPreemptively<ProcessOutcome>(JavaDuration.ofSeconds(20)) {
+                    BoundedProcessIo.run(process, null, 500.milliseconds, 1024, destroyGrace = 500.milliseconds)
+                }
+
+                assertTrue(outcome.timedOut)
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "process still running after the destroy grace")
+            } finally {
+                process.destroyForcibly()
+            }
+        }
+
+        @Test
         fun `an interrupt during the destroy grace still kills a process that ignores SIGTERM`() {
             // The trap is inherited through exec, so the process itself ignores the polite destroy.
             val process = sh("trap '' TERM; exec sleep 60")
