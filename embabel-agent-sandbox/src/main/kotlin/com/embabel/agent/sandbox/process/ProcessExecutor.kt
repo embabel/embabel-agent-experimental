@@ -15,6 +15,7 @@
  */
 package com.embabel.agent.sandbox.process
 
+import com.embabel.agent.sandbox.BoundedProcessIo
 import com.embabel.agent.sandbox.ExecutionArtifact
 import com.embabel.agent.sandbox.ExecutionRequest
 import com.embabel.agent.sandbox.ExecutionResult
@@ -23,7 +24,6 @@ import com.embabel.agent.sandbox.SandboxedExecutor
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
 import kotlin.time.measureTimedValue
 
@@ -63,11 +63,18 @@ import kotlin.time.measureTimedValue
  *
  * @param baseEnvironment base environment variables for all executions
  * @param inheritEnvironment whether to inherit the current process environment
+ * @param maxOutputBytes the most bytes kept from each of stdout and stderr; longer output keeps its
+ *   start and end, and the result reports how many bytes were dropped
  */
 class ProcessExecutor(
     private val baseEnvironment: Map<String, String> = emptyMap(),
     private val inheritEnvironment: Boolean = true,
+    private val maxOutputBytes: Int = SandboxConfig.DEFAULT_MAX_OUTPUT_BYTES,
 ) : SandboxedExecutor {
+
+    init {
+        require(maxOutputBytes > 0) { "maxOutputBytes must be positive: $maxOutputBytes" }
+    }
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -112,6 +119,8 @@ class ProcessExecutor(
                         stderr = result.stderr,
                         duration = duration,
                         artifacts = artifacts,
+                        stdoutTruncatedBytes = result.stdoutTruncatedBytes,
+                        stderrTruncatedBytes = result.stderrTruncatedBytes,
                     )
                 }
 
@@ -121,6 +130,7 @@ class ProcessExecutor(
                     ExecutionResult.TimedOut(
                         partialStderr = result.stderr,
                         duration = duration,
+                        stderrTruncatedBytes = result.stderrTruncatedBytes,
                     )
                 }
 
@@ -163,55 +173,28 @@ class ProcessExecutor(
             env["OUTPUT_DIR"] = outputDir.toAbsolutePath().toString()
 
             val process = processBuilder.start()
+            val outcome = BoundedProcessIo.run(
+                process = process,
+                stdin = request.stdin,
+                timeout = request.timeout,
+                // Without capture the output is still drained, so the command never blocks on a full pipe.
+                maxOutputBytes = if (request.captureOutput) maxOutputBytes else 0,
+            )
+            val stdout = if (request.captureOutput) outcome.stdout else null
+            val stderr = if (request.captureOutput) outcome.stderr else null
 
-            // Write stdin if provided
-            if (request.stdin != null) {
-                process.outputStream.bufferedWriter().use { writer ->
-                    writer.write(request.stdin)
-                }
-            } else {
-                process.outputStream.close()
-            }
-
-            // Read stdout and stderr concurrently
-            var stdout = ""
-            var stderr = ""
-
-            val stdoutThread = Thread {
-                stdout = if (request.captureOutput) {
-                    process.inputStream.bufferedReader().readText()
-                } else {
-                    process.inputStream.bufferedReader().use { it.skip(Long.MAX_VALUE) }
-                    ""
-                }
-            }.apply { start() }
-
-            val stderrThread = Thread {
-                stderr = if (request.captureOutput) {
-                    process.errorStream.bufferedReader().readText()
-                } else {
-                    process.errorStream.bufferedReader().use { it.skip(Long.MAX_VALUE) }
-                    ""
-                }
-            }.apply { start() }
-
-            // Wait with timeout
-            val completed = process.waitFor(request.timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-
-            if (!completed) {
-                process.destroyForcibly()
-                stdoutThread.join(1000)
-                stderrThread.join(1000)
-                return ProcessResult.TimedOut(stderr)
-            }
-
-            stdoutThread.join()
-            stderrThread.join()
+            val exitCode = outcome.exitCode
+                ?: return ProcessResult.TimedOut(
+                    stderr = stderr?.text().orEmpty(),
+                    stderrTruncatedBytes = stderr?.omittedBytes ?: 0,
+                )
 
             ProcessResult.Completed(
-                exitCode = process.exitValue(),
-                stdout = stdout,
-                stderr = stderr,
+                exitCode = exitCode,
+                stdout = stdout?.text().orEmpty(),
+                stderr = stderr?.text().orEmpty(),
+                stdoutTruncatedBytes = stdout?.omittedBytes ?: 0,
+                stderrTruncatedBytes = stderr?.omittedBytes ?: 0,
             )
         } catch (e: Exception) {
             ProcessResult.Failed(e.message ?: "Unknown error starting process")
@@ -252,10 +235,13 @@ class ProcessExecutor(
             val exitCode: Int,
             val stdout: String,
             val stderr: String,
+            val stdoutTruncatedBytes: Long,
+            val stderrTruncatedBytes: Long,
         ) : ProcessResult()
 
         data class TimedOut(
             val stderr: String,
+            val stderrTruncatedBytes: Long,
         ) : ProcessResult()
 
         data class Failed(

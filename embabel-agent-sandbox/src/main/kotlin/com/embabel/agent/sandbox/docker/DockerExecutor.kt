@@ -15,6 +15,7 @@
  */
 package com.embabel.agent.sandbox.docker
 
+import com.embabel.agent.sandbox.BoundedProcessIo
 import com.embabel.agent.sandbox.ExecutionArtifact
 import com.embabel.agent.sandbox.ExecutionRequest
 import com.embabel.agent.sandbox.ExecutionResult
@@ -27,7 +28,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.io.path.absolutePathString
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.measureTime
 
 /**
  * Docker-based executor that runs commands inside containers for strong isolation.
@@ -71,6 +71,8 @@ import kotlin.time.measureTime
  * @param workDir working directory inside the container
  * @param mounts additional volume mounts
  * @param readOnlyRootfs whether to mount the root filesystem as read-only
+ * @param maxOutputBytes the most bytes kept from each of stdout and stderr; longer output keeps its
+ *   start and end, and the result reports how many bytes were dropped
  */
 class DockerExecutor(
     private val image: String,
@@ -82,7 +84,12 @@ class DockerExecutor(
     private val workDir: String? = null,
     private val mounts: List<Mount> = emptyList(),
     private val readOnlyRootfs: Boolean = false,
+    private val maxOutputBytes: Int = SandboxConfig.DEFAULT_MAX_OUTPUT_BYTES,
 ) : SandboxedExecutor {
+
+    init {
+        require(maxOutputBytes > 0) { "maxOutputBytes must be positive: $maxOutputBytes" }
+    }
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -158,66 +165,24 @@ class DockerExecutor(
             val dockerCommand = buildDockerCommand(request, inputDir, outputDir)
             logger.debug("Executing docker command: {}", dockerCommand.joinToString(" "))
 
-            val processBuilder = ProcessBuilder(dockerCommand)
-                .redirectErrorStream(false)
+            val process = ProcessBuilder(dockerCommand).redirectErrorStream(false).start()
+            val outcome = BoundedProcessIo.run(
+                process = process,
+                stdin = request.stdin,
+                timeout = request.timeout,
+                maxOutputBytes = maxOutputBytes,
+                onStdoutLine = request.stdoutCallback,
+            )
 
-            val process = processBuilder.start()
-
-            // Write stdin if provided
-            if (request.stdin != null) {
-                process.outputStream.bufferedWriter().use { it.write(request.stdin) }
-            } else {
-                process.outputStream.close()
-            }
-
-            // Read stdout line-by-line in a background thread so we can
-            // stream progress via the callback while Docker is still running.
-            val outputLines = mutableListOf<String>()
-            val stdoutThread = Thread {
-                try {
-                    process.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { rawLine ->
-                            // Strip carriage returns added by Docker's -t (pseudo-TTY) flag.
-                            // Without this, JSON parsing fails on the trailing \r.
-                            val line = rawLine.trimEnd('\r')
-                            outputLines.add(line)
-                            logger.debug("Docker stdout [{}]: {}", outputLines.size, line.take(80))
-                            request.stdoutCallback?.invoke(line)
-                        }
-                    }
-                    logger.info("Docker stdout reader finished: {} lines read", outputLines.size)
-                } catch (e: Exception) {
-                    logger.warn("Docker stdout reader error: {}", e.message)
-                }
-            }.apply { isDaemon = true; start() }
-
-            var stderr = ""
-            val stderrThread = Thread {
-                stderr = process.errorStream.bufferedReader().readText()
-            }.apply { isDaemon = true; start() }
-
-            // Wait with timeout
-            val completed: Boolean
-            val duration = measureTime {
-                completed = process.waitFor(request.timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-            }
-
-            if (!completed) {
-                process.destroyForcibly()
-                stdoutThread.join(1000)
-                stderrThread.join(1000)
+            val exitCode = outcome.exitCode
+            if (exitCode == null) {
                 cleanupDirectory(tempBase)
                 return ExecutionResult.TimedOut(
-                    partialStderr = stderr.takeIf { it.isNotBlank() },
-                    duration = duration,
+                    partialStderr = outcome.stderr.text().takeIf { it.isNotBlank() },
+                    duration = outcome.duration,
+                    stderrTruncatedBytes = outcome.stderr.omittedBytes,
                 )
             }
-
-            stdoutThread.join()
-            stderrThread.join()
-
-            val stdout = outputLines.joinToString("\n")
-            val exitCode = process.exitValue()
 
             // Collect artifacts before cleanup
             val artifacts = collectAndCopyArtifacts(outputDir)
@@ -226,10 +191,14 @@ class DockerExecutor(
 
             return ExecutionResult.Completed(
                 exitCode = exitCode,
-                stdout = stdout,
-                stderr = stderr,
-                duration = duration,
+                // Lines with Docker's -t (pseudo-TTY) carriage returns stripped: without this,
+                // JSON parsing fails on the trailing \r.
+                stdout = outcome.stdout.lines(),
+                stderr = outcome.stderr.text(),
+                duration = outcome.duration,
                 artifacts = artifacts,
+                stdoutTruncatedBytes = outcome.stdout.omittedBytes,
+                stderrTruncatedBytes = outcome.stderr.omittedBytes,
             )
         } catch (e: Exception) {
             logger.error("Docker execution failed: {}", e.message, e)
