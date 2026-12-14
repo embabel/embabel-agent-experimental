@@ -20,6 +20,7 @@ import com.embabel.agent.sandbox.ExecutionRequest
 import com.embabel.agent.sandbox.ExecutionResult
 import com.embabel.agent.sandbox.SandboxConfig
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.condition.DisabledOnOs
 import org.junit.jupiter.api.condition.OS
 import kotlin.test.assertEquals
@@ -149,5 +150,65 @@ class ProcessExecutorTest {
         )
 
         assertIs<ExecutionResult.Failed>(result)
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS, disabledReason = "Requires Unix commands (sh)")
+    fun `large output keeps head and tail and reports the cut`() {
+        val result = ProcessExecutor(maxOutputBytes = 1024).execute(
+            ExecutionRequest(
+                command = listOf("sh", "-c", "echo HEAD; head -c 100000 /dev/zero | tr '\\0' x; echo; echo TAIL >&2; head -c 5000 /dev/zero >&2"),
+                timeout = 30.seconds,
+            )
+        )
+
+        assertIs<ExecutionResult.Completed>(result)
+        assertTrue(result.stdout.startsWith("HEAD\nxxx"))
+        assertTrue(result.stdout.endsWith("xxx\n"))
+        assertTrue(result.stdout.length < 1024 + 100)
+        assertEquals("HEAD\n".length + 100_000L + 1 - 1024, result.stdoutTruncatedBytes)
+        assertEquals("TAIL\n".length + 5000L - 1024, result.stderrTruncatedBytes)
+        assertTrue(result.truncated)
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS, disabledReason = "Requires Unix commands (sh)")
+    fun `without captureOutput the output is drained and discarded`() {
+        val result = ProcessExecutor(maxOutputBytes = 1024).execute(
+            ExecutionRequest(
+                command = listOf("sh", "-c", "head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; exit 4"),
+                timeout = 30.seconds,
+                captureOutput = false,
+            )
+        )
+
+        assertIs<ExecutionResult.Completed>(result)
+        assertEquals(4, result.exitCode)
+        assertEquals("", result.stdout)
+        assertEquals("", result.stderr)
+        assertEquals(0, result.stdoutTruncatedBytes)
+        assertEquals(0, result.stderrTruncatedBytes)
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS, disabledReason = "Requires Unix commands (sh)")
+    fun `a command that exits without reading all its stdin completes`() {
+        val result = ProcessExecutor().execute(
+            ExecutionRequest(
+                command = listOf("sh", "-c", "head -c 3; exit 0"),
+                stdin = "z".repeat(10_000_000),
+                timeout = 30.seconds,
+            )
+        )
+
+        assertIs<ExecutionResult.Completed>(result)
+        assertEquals(0, result.exitCode)
+        assertEquals("zzz", result.stdout)
+    }
+
+    @Test
+    fun `maxOutputBytes must be positive`() {
+        assertThrows<IllegalArgumentException> { ProcessExecutor(maxOutputBytes = 0) }
+        assertThrows<IllegalArgumentException> { SandboxConfig(maxOutputBytes = 0) }
     }
 }

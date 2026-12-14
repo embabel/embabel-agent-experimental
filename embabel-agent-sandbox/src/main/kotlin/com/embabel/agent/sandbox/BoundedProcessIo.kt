@@ -38,6 +38,8 @@ import kotlin.time.TimeSource
  * - On timeout the process is destroyed, forcibly if it outlives a short grace.
  * - After the process ends, the drains are joined with a bound: a descendant that inherited the pipes
  *   and outlives the process cannot hang the caller; what was read by then is returned.
+ * - If the calling thread is interrupted while waiting, the process is destroyed forcibly and the
+ *   [InterruptedException] is rethrown.
  */
 internal object BoundedProcessIo {
 
@@ -84,7 +86,15 @@ internal object BoundedProcessIo {
             daemon("stdin") { writeStdin(process, stdin, stopWriting) }
         }
 
-        val completed = process.waitFor(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+        val completed = try {
+            process.waitFor(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            // The caller gave up: don't leave the command running, or the writer feeding it.
+            process.destroyForcibly()
+            stopWriting.set(true)
+            writer?.interrupt()
+            throw e
+        }
         if (!completed) {
             process.destroy()
             if (!process.waitFor(destroyGrace.inWholeMilliseconds, TimeUnit.MILLISECONDS)) {

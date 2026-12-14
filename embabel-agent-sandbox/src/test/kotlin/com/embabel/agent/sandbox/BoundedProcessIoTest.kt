@@ -21,8 +21,10 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.DisabledOnOs
 import org.junit.jupiter.api.condition.OS
 import java.time.Duration as JavaDuration
+import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -236,6 +238,47 @@ class BoundedProcessIoTest {
             assertNotNull(outcome.exitCode)
             assertEquals(1, calls)
             assertTrue(outcome.stdout.text().endsWith("end\n"))
+        }
+
+        @Test
+        fun `an endless line without a newline reaches the callback cut to the limit`() {
+            val lines = mutableListOf<String>()
+
+            val outcome = BoundedProcessIo.run(
+                sh("head -c 5000000 /dev/zero | tr '\\0' x"),
+                stdin = null,
+                timeout = 30.seconds,
+                maxOutputBytes = 1024,
+                onStdoutLine = { lines += it },
+            )
+
+            assertEquals(0, outcome.exitCode)
+            assertEquals(listOf("x".repeat(1024)), lines)
+            assertEquals(5_000_000L - 1024, outcome.stdout.omittedBytes)
+        }
+
+        @Test
+        fun `an interrupted caller destroys the process`() {
+            val process = sh("sleep 60")
+            try {
+                var thrown: Throwable? = null
+                val caller = Thread {
+                    try {
+                        BoundedProcessIo.run(process, "x".repeat(10_000_000), 60.seconds, 1024)
+                    } catch (e: Throwable) {
+                        thrown = e
+                    }
+                }
+                caller.start()
+                Thread.sleep(300)
+                caller.interrupt()
+                caller.join(10_000)
+
+                assertIs<InterruptedException>(thrown)
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "process still running after the caller was interrupted")
+            } finally {
+                process.destroyForcibly()
+            }
         }
     }
 }
