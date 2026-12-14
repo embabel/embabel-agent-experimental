@@ -239,6 +239,10 @@ sealed interface ExecutionResult {
      * @param stderr captured standard error
      * @param duration how long execution took
      * @param artifacts files produced in OUTPUT_DIR
+     * @param stdoutTruncatedBytes bytes of standard output not kept because it outgrew the executor's
+     *   output limit. When nonzero, [stdout] holds the start and the end of the output with a marker
+     *   line between them. 0 when all of it was kept.
+     * @param stderrTruncatedBytes the same for [stderr]
      */
     data class Completed(
         val exitCode: Int,
@@ -246,10 +250,15 @@ sealed interface ExecutionResult {
         val stderr: String,
         override val duration: Duration,
         val artifacts: List<ExecutionArtifact> = emptyList(),
+        val stdoutTruncatedBytes: Long = 0,
+        val stderrTruncatedBytes: Long = 0,
     ) : ExecutionResult {
 
         /** Whether the process exited successfully (exit code 0) */
         val success: Boolean get() = exitCode == 0
+
+        /** Whether part of stdout or stderr was dropped to stay within the output limit. */
+        val truncated: Boolean get() = stdoutTruncatedBytes > 0 || stderrTruncatedBytes > 0
     }
 
     /**
@@ -257,10 +266,13 @@ sealed interface ExecutionResult {
      *
      * @param partialStderr any stderr captured before timeout
      * @param duration how long before timeout
+     * @param stderrTruncatedBytes bytes of stderr not kept in [partialStderr] because it outgrew the
+     *   executor's output limit; 0 when all of it was kept
      */
     data class TimedOut(
         val partialStderr: String? = null,
         override val duration: Duration,
+        val stderrTruncatedBytes: Long = 0,
     ) : ExecutionResult
 
     /**

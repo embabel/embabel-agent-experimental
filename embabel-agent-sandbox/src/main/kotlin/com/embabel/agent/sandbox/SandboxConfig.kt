@@ -89,7 +89,17 @@ data class SandboxConfig(
      * ```
      */
     val extraHosts: Map<String, String> = emptyMap(),
+    /**
+     * The most bytes of a command's stdout, and separately of its stderr, kept in an
+     * [ExecutionResult]. Longer output keeps its start and its end, drops the middle, and the
+     * result reports how many bytes were dropped.
+     */
+    val maxOutputBytes: Int = DEFAULT_MAX_OUTPUT_BYTES,
 ) {
+
+    init {
+        require(maxOutputBytes > 0) { "maxOutputBytes must be positive: $maxOutputBytes" }
+    }
 
     /**
      * Create a [SandboxedExecutor] from this config, or null if not enabled.
@@ -108,6 +118,12 @@ data class SandboxConfig(
             memoryLimit = memory,
             cpuLimit = cpus,
             baseEnvironment = envFromHost + envFromMapping,
+            maxOutputBytes = maxOutputBytes,
         )
+    }
+
+    companion object {
+        /** Default for [maxOutputBytes]: 4 MiB per stream. */
+        const val DEFAULT_MAX_OUTPUT_BYTES: Int = 4 * 1024 * 1024
     }
 }

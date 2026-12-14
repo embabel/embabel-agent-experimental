@@ -15,6 +15,7 @@
  */
 package com.embabel.agent.sandbox.docker
 
+import com.embabel.agent.sandbox.BoundedProcessIo
 import com.embabel.agent.sandbox.ExecutionRequest
 import com.embabel.agent.sandbox.ExecutionResult
 import com.embabel.agent.sandbox.SandboxConfig
@@ -25,7 +26,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
-import kotlin.time.measureTime
 
 /**
  * Docker-backed [SandboxSession] that maintains a long-lived container.
@@ -34,6 +34,10 @@ import kotlin.time.measureTime
  * Commands are executed via `docker exec`. State (files, packages, env) persists
  * across executions. The container can be paused (`docker pause`) and resumed
  * (`docker unpause`) without losing any state including tmpfs mounts.
+ *
+ * An execution keeps at most [SandboxConfig.maxOutputBytes] of stdout and of stderr (the start and
+ * the end; the result reports what was dropped), writes stdin under the request's timeout, and
+ * destroys the `docker exec` process when that timeout passes.
  *
  * @param label human-readable session label
  * @param config sandbox configuration
@@ -167,67 +171,29 @@ class DockerSandboxSession(
         logger.debug("Session '{}' exec: {}", id, request.command.joinToString(" ").take(100))
 
         return try {
-            val processBuilder = ProcessBuilder(execCmd)
-                .redirectErrorStream(false)
-
-            val process = processBuilder.start()
-
-            // Write stdin if provided
-            if (request.stdin != null) {
-                process.outputStream.bufferedWriter().use { it.write(request.stdin) }
-            } else {
-                process.outputStream.close()
-            }
-
-            // Read stdout with optional callback
-            val outputLines = mutableListOf<String>()
-            val stdoutThread = Thread {
-                try {
-                    process.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { rawLine ->
-                            val line = rawLine.trimEnd('\r')
-                            outputLines.add(line)
-                            request.stdoutCallback?.invoke(line)
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }.apply { isDaemon = true; start() }
-
-            var stderr = ""
-            val stderrThread = Thread {
-                stderr = process.errorStream.bufferedReader().readText()
-            }.apply { isDaemon = true; start() }
-
-            val completed: Boolean
-            val duration = measureTime {
-                completed = process.waitFor(
-                    request.timeout.inWholeMilliseconds,
-                    TimeUnit.MILLISECONDS,
-                )
-            }
-
-            if (!completed) {
-                process.destroyForcibly()
-                stdoutThread.join(1000)
-                stderrThread.join(1000)
-                lastActiveAt = Instant.now()
-                return ExecutionResult.TimedOut(
-                    partialStderr = stderr.takeIf { it.isNotBlank() },
-                    duration = duration,
-                )
-            }
-
-            stdoutThread.join()
-            stderrThread.join()
-
+            val process = ProcessBuilder(execCmd).redirectErrorStream(false).start()
+            val outcome = BoundedProcessIo.run(
+                process = process,
+                stdin = request.stdin,
+                timeout = request.timeout,
+                maxOutputBytes = config.maxOutputBytes,
+                onStdoutLine = request.stdoutCallback,
+            )
             lastActiveAt = Instant.now()
+            val exitCode = outcome.exitCode
+                ?: return ExecutionResult.TimedOut(
+                    partialStderr = outcome.stderr.text().takeIf { it.isNotBlank() },
+                    duration = outcome.duration,
+                    stderrTruncatedBytes = outcome.stderr.omittedBytes,
+                )
             ExecutionResult.Completed(
-                exitCode = process.exitValue(),
-                stdout = outputLines.joinToString("\n"),
-                stderr = stderr,
-                duration = duration,
+                exitCode = exitCode,
+                stdout = outcome.stdout.lines(),
+                stderr = outcome.stderr.text(),
+                duration = outcome.duration,
                 artifacts = emptyList(),
+                stdoutTruncatedBytes = outcome.stdout.omittedBytes,
+                stderrTruncatedBytes = outcome.stderr.omittedBytes,
             )
         } catch (e: Exception) {
             logger.error("Session '{}' execution failed: {}", id, e.message, e)
