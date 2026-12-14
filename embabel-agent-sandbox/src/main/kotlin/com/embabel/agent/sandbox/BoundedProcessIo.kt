@@ -59,7 +59,9 @@ internal object BoundedProcessIo {
      * @param timeout how long the process may run, counted from this call
      * @param maxOutputBytes the most bytes kept from each of stdout and stderr
      * @param onStdoutLine called for each stdout line as it arrives (line terminators as
-     *   [BufferedReader.readLine] sees them); a line longer than [maxOutputBytes] is cut to that length
+     *   [BufferedReader.readLine] sees them); a line longer than [maxOutputBytes] is cut to that length.
+     *   It is called on a drain thread, and not after this function returns or throws, except that a
+     *   call already in progress then may still finish.
      */
     fun run(
         process: Process,
@@ -87,29 +89,37 @@ internal object BoundedProcessIo {
         }
 
         val completed = try {
-            process.waitFor(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+            process.waitFor(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS).also { completed ->
+                if (!completed) {
+                    process.destroy()
+                    if (!process.waitFor(destroyGrace.inWholeMilliseconds, TimeUnit.MILLISECONDS)) {
+                        process.destroyForcibly()
+                        process.waitFor(destroyGrace.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+                    }
+                }
+            }
         } catch (e: InterruptedException) {
-            // The caller gave up: don't leave the command running, or the writer feeding it.
+            // The caller gave up, while waiting or during the destroy grace: don't leave the command
+            // running, or the writer feeding it.
             process.destroyForcibly()
             stopWriting.set(true)
             writer?.interrupt()
+            lines?.close()
             throw e
-        }
-        if (!completed) {
-            process.destroy()
-            if (!process.waitFor(destroyGrace.inWholeMilliseconds, TimeUnit.MILLISECONDS)) {
-                process.destroyForcibly()
-                process.waitFor(destroyGrace.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-            }
         }
         val duration = started.elapsedNow()
         stopWriting.set(true)
         writer?.interrupt()
 
         val joinDeadline = TimeSource.Monotonic.markNow() + drainGrace
-        for (thread in listOfNotNull(stdoutThread, stderrThread, writer)) {
-            val left = -joinDeadline.elapsedNow()
-            if (left.isPositive()) thread.join(left.inWholeMilliseconds.coerceAtLeast(1))
+        try {
+            for (thread in listOfNotNull(stdoutThread, stderrThread, writer)) {
+                val left = -joinDeadline.elapsedNow()
+                if (left.isPositive()) thread.join(left.inWholeMilliseconds.coerceAtLeast(1))
+            }
+        } finally {
+            // A drain still running has output from a descendant: the caller's callback is done with.
+            lines?.close()
         }
         if (stdoutThread.isAlive || stderrThread.isAlive) {
             logger.debug("Output still open {} after the process ended; returning what was read", drainGrace)
@@ -332,8 +342,8 @@ internal class CapturedOutput private constructor(
 
 /**
  * Splits a byte stream into lines as [BufferedReader.readLine] does (`\n`, `\r` or `\r\n` ends a line)
- * and hands each to [sink], cut to [maxLineBytes]. If [sink] throws, it is not called again, and the
- * stream is still drained.
+ * and hands each to [sink], cut to [maxLineBytes]. If [sink] throws, or once [close] is called, [sink]
+ * is not called again, and the stream is still drained.
  */
 private class LineEmitter(private val maxLineBytes: Int, private val sink: (String) -> Unit) {
 
@@ -342,6 +352,14 @@ private class LineEmitter(private val maxLineBytes: Int, private val sink: (Stri
     private var cut = false
     private var lastWasCr = false
     private var failed = false
+
+    @Volatile
+    private var closed = false
+
+    /** Stops calls to [sink]; called from another thread than the one feeding this. */
+    fun close() {
+        closed = true
+    }
 
     fun feed(bytes: ByteArray, offset: Int, length: Int) {
         for (i in offset until offset + length) {
@@ -373,7 +391,7 @@ private class LineEmitter(private val maxLineBytes: Int, private val sink: (Stri
         if (cut) bytes = bytes.copyOf(CapturedOutput.completeUtf8Prefix(bytes))
         line.reset()
         cut = false
-        if (failed) return
+        if (failed || closed) return
         try {
             sink(String(bytes, Charsets.UTF_8))
         } catch (e: Exception) {

@@ -280,5 +280,49 @@ class BoundedProcessIoTest {
                 process.destroyForcibly()
             }
         }
+
+        @Test
+        fun `an interrupt during the destroy grace still kills a process that ignores SIGTERM`() {
+            // The trap is inherited through exec, so the process itself ignores the polite destroy.
+            val process = sh("trap '' TERM; exec sleep 60")
+            try {
+                var thrown: Throwable? = null
+                val caller = Thread {
+                    try {
+                        BoundedProcessIo.run(process, null, 500.milliseconds, 1024, destroyGrace = 60.seconds)
+                    } catch (e: Throwable) {
+                        thrown = e
+                    }
+                }
+                caller.start()
+                Thread.sleep(2_000) // past the timeout: the caller now waits out the destroy grace
+                caller.interrupt()
+                caller.join(10_000)
+
+                assertIs<InterruptedException>(thrown)
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "process still running after the caller was interrupted")
+            } finally {
+                process.destroyForcibly()
+            }
+        }
+
+        @Test
+        fun `the line callback is not called after run returns`() {
+            val lines = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+            val outcome = BoundedProcessIo.run(
+                // A descendant keeps stdout open and writes after the command has exited.
+                sh("echo early; (sleep 2; echo late) & exit 0"),
+                stdin = null,
+                timeout = 10.seconds,
+                maxOutputBytes = 1024,
+                onStdoutLine = { lines += it },
+                drainGrace = 200.milliseconds,
+            )
+            Thread.sleep(4_000) // well past the descendant's write
+
+            assertEquals(0, outcome.exitCode)
+            assertEquals(listOf("early"), lines.toList())
+        }
     }
 }
