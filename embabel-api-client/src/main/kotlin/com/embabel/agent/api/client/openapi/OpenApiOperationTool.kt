@@ -545,7 +545,7 @@ class OpenApiOperationTool(
         val bodySchema = requestBodySchema() ?: return null
 
         val bodyProps = bodySchema.properties?.keys?.toSet().orEmpty()
-        val isObjectBody = (bodySchema.type == "object" || bodyProps.isNotEmpty())
+        val isObjectBody = (bodySchema.declaredType() == "object" || bodyProps.isNotEmpty())
 
         if (!isObjectBody) {
             // Non-object body — use the wrapper key directly.
@@ -935,7 +935,7 @@ class OpenApiOperationTool(
                 // Type inference: explicit `type` wins; otherwise infer from
                 // structure. A schema with `properties` but no `type` is
                 // implicitly object; a schema with `items` is implicitly array.
-                val inferredType = schema.type ?: when {
+                val inferredType = schema.declaredType() ?: when {
                     schema is ArraySchema || schema.items != null -> "array"
                     schema.properties != null -> "object"
                     schema.allOf != null || schema.oneOf != null || schema.anyOf != null -> "object"
@@ -1073,12 +1073,8 @@ class OpenApiOperationTool(
             val schema = param.schema?.deref(componentsSchemas)
             val type = mapSchemaType(schema)
             val itemType = if (type == Tool.ParameterType.ARRAY && schema != null) {
-                if (schema is ArraySchema) {
-                    schema.items?.deref(componentsSchemas)?.let { mapSchemaType(it) }
-                        ?: Tool.ParameterType.STRING
-                } else {
-                    Tool.ParameterType.STRING
-                }
+                // Not gated on ArraySchema: an OpenAPI 3.1 array is a plain JSON schema with `items`.
+                schema.items?.deref(componentsSchemas)?.let { mapSchemaType(it) } ?: Tool.ParameterType.STRING
             } else null
             return Tool.Parameter(
                 name = param.name,
@@ -1123,13 +1119,9 @@ class OpenApiOperationTool(
             } else null
 
             val itemType = if (type == Tool.ParameterType.ARRAY) {
-                if (derefed is ArraySchema) {
-                    derefed.items?.deref(componentsSchemas)?.let { mapSchemaType(it) }
-                        ?: Tool.ParameterType.STRING
-                } else {
-                    // Fallback for array params without ArraySchema (e.g. Swagger 2.0 conversion)
-                    Tool.ParameterType.STRING
-                }
+                // Not gated on ArraySchema: an OpenAPI 3.1 array is a plain JSON schema with `items`.
+                // An array with no `items` (e.g. a Swagger 2.0 conversion) falls back to strings.
+                derefed.items?.deref(componentsSchemas)?.let { mapSchemaType(it) } ?: Tool.ParameterType.STRING
             } else null
 
             return Tool.Parameter(
@@ -1144,7 +1136,7 @@ class OpenApiOperationTool(
         }
 
         private fun mapSchemaType(schema: Schema<*>?): Tool.ParameterType {
-            return when (schema?.type) {
+            return when (schema?.declaredType()) {
                 "string" -> Tool.ParameterType.STRING
                 "integer" -> Tool.ParameterType.INTEGER
                 "number" -> Tool.ParameterType.NUMBER
@@ -1166,6 +1158,14 @@ internal fun Operation.requestBodyMediaType(): String? = requestBody?.content?.k
         .firstNotNullOfOrNull { type -> keys.firstOrNull { it.equals(type, ignoreCase = true) } }
         ?: keys.firstOrNull()
 }
+
+/**
+ * The schema's JSON type under either OpenAPI version. A 3.0 document sets `type`; a 3.1 document
+ * is parsed into `types`, a set that may also carry "null" for a nullable value, and leaves `type`
+ * unset. Reading `type` alone typed every parameter of a 3.1 document as a string, so an integer
+ * id and a nested object were both sent as strings.
+ */
+internal fun Schema<*>.declaredType(): String? = type ?: types?.firstOrNull { it != "null" }
 
 internal fun Operation.requestBodyMediaSchema(): Schema<*>? = requestBodyMediaType()?.let { requestBody.content[it]?.schema }
 
