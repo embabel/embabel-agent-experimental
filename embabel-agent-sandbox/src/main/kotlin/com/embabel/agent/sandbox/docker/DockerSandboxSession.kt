@@ -20,6 +20,7 @@ import com.embabel.agent.sandbox.ExecutionResult
 import com.embabel.agent.sandbox.SandboxConfig
 import com.embabel.agent.sandbox.SandboxSession
 import org.slf4j.LoggerFactory
+import java.math.BigDecimal
 import java.nio.file.Path
 import java.time.Instant
 import java.util.UUID
@@ -27,12 +28,16 @@ import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
 import kotlin.time.measureTime
 
+private val commandSupervisor = DockerSandboxSession::class.java
+    .getResourceAsStream("supervise-command.sh")!!.bufferedReader().use { it.readText() }
+
 /**
  * Docker-backed [SandboxSession] that maintains a long-lived container.
  *
  * The container is created and started atomically with `docker run -d`.
- * Commands are executed via `docker exec`. State (files, packages, env) persists
- * across executions. The container can be paused (`docker pause`) and resumed
+ * Commands with a deadline run under a process group in the container. Images must
+ * provide sh, setsid, mktemp, mkfifo, cat and fractional sleep, with a writable /tmp.
+ * State (files, packages, env) persists across executions. The container can be paused (`docker pause`) and resumed
  * (`docker unpause`) without losing any state including tmpfs mounts.
  *
  * @param label human-readable session label
@@ -84,7 +89,7 @@ class DockerSandboxSession(
      */
     private fun startContainer() {
         val cmd = mutableListOf(
-            docker, "run", "-d",
+            docker, "run", "-d", "--init",
             "--name", containerName,
         )
 
@@ -162,6 +167,12 @@ class DockerSandboxSession(
         }
 
         execCmd.add(cid)
+        if (request.timeout <= Duration.ZERO) return ExecutionResult.TimedOut(duration = Duration.ZERO)
+        val timeoutMarker = "embabel-session-timeout-${UUID.randomUUID()}"
+        if (request.timeout.isFinite()) {
+            val seconds = BigDecimal.valueOf(request.timeout.inWholeMilliseconds.coerceAtLeast(1), 3)
+            execCmd.addAll(listOf("sh", "-c", commandSupervisor, "supervise", seconds.toPlainString(), timeoutMarker))
+        }
         execCmd.addAll(request.command)
 
         logger.debug("Session '{}' exec: {}", id, request.command.joinToString(" ").take(100))
@@ -213,7 +224,7 @@ class DockerSandboxSession(
                 stderrThread.join(1000)
                 lastActiveAt = Instant.now()
                 return ExecutionResult.TimedOut(
-                    partialStderr = stderr.takeIf { it.isNotBlank() },
+                    partialStderr = stderr.replace(timeoutMarker, "").takeIf { it.isNotBlank() },
                     duration = duration,
                 )
             }
@@ -222,6 +233,12 @@ class DockerSandboxSession(
             stderrThread.join()
 
             lastActiveAt = Instant.now()
+            if (timeoutMarker in stderr) {
+                return ExecutionResult.TimedOut(
+                    partialStderr = stderr.replace(timeoutMarker, "").takeIf { it.isNotBlank() },
+                    duration = duration,
+                )
+            }
             ExecutionResult.Completed(
                 exitCode = process.exitValue(),
                 stdout = outputLines.joinToString("\n"),
