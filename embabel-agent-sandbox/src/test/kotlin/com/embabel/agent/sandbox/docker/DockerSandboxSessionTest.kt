@@ -89,6 +89,50 @@ class DockerSandboxSessionTest {
     }
 
     @Test
+    fun `timeout stops the command and its children but leaves the session usable`() {
+        session = DockerSandboxSession(label = "test", config = config, ttl = 1.hours)
+        val box = session!!
+        val result = box.execute(ExecutionRequest(
+            command = listOf("sh", "-c", "touch /tmp/started; (sleep 3; touch /tmp/from-child) & sleep 3; touch /tmp/from-command; wait"),
+            timeout = 1.seconds,
+        ))
+        assertIs<ExecutionResult.TimedOut>(result)
+        val check = box.execute(ExecutionRequest(
+            command = listOf("sh", "-c", "sleep 3; test -e /tmp/started && test ! -e /tmp/from-child && test ! -e /tmp/from-command"),
+            timeout = 10.seconds,
+        ))
+        assertEquals(0, assertIs<ExecutionResult.Completed>(check).exitCode)
+    }
+
+    @Test
+    fun `timeout stops a child holding output open after its shell exits`() {
+        session = DockerSandboxSession(label = "test", config = config, ttl = 1.hours)
+        val box = session!!
+        val result = box.execute(ExecutionRequest(
+            command = listOf("sh", "-c", "touch /tmp/started; (sleep 3; touch /tmp/too-late) &"),
+            timeout = 1.seconds,
+        ))
+        assertIs<ExecutionResult.TimedOut>(result)
+        val check = box.execute(ExecutionRequest(
+            command = listOf("sh", "-c", "sleep 3; test -e /tmp/started && test ! -e /tmp/too-late"),
+            timeout = 10.seconds,
+        ))
+        assertEquals(0, assertIs<ExecutionResult.Completed>(check).exitCode)
+    }
+
+    @Test
+    fun `session deadline preserves arguments stdin and ordinary nonzero exits`() {
+        session = DockerSandboxSession(label = "test", config = config, ttl = 1.hours)
+        val result = session!!.execute(ExecutionRequest(
+            command = listOf("sh", "-c", "cat; printf '%s' \"$1\"; exit 137", "fixture", "two words"),
+            stdin = "input:",
+            timeout = 5.seconds,
+        ))
+        assertEquals(137, assertIs<ExecutionResult.Completed>(result).exitCode)
+        assertEquals("input:two words", result.stdout)
+    }
+
+    @Test
     fun `state persists across executions`() {
         session = DockerSandboxSession(label = "test", config = config, ttl = 1.hours)
 
