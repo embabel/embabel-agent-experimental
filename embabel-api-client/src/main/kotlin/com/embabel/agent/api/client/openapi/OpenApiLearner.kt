@@ -32,6 +32,7 @@ import io.swagger.parser.OpenAPIParser
 import io.swagger.v3.parser.core.models.ParseOptions
 import org.slf4j.LoggerFactory
 import org.springframework.web.client.RestClient
+import java.net.http.HttpClient
 
 /**
  * [ApiLearner] that learns APIs from OpenAPI specs.
@@ -204,6 +205,26 @@ class OpenApiLearner(
             nameOverride: String? = null,
             clientProperties: OpenApiClientProperties = OpenApiClientProperties(),
             serverVariables: Map<String, String> = emptyMap(),
+        ): ProgressiveTool = buildTool(
+            source, openApi, credentials, tags, operationIds, nameOverride, clientProperties, serverVariables, httpClient = null,
+        )
+
+        /**
+         * The same, sending the tools' calls through [httpClient], which the caller owns and closes. It must be built
+         * with `Redirect.NEVER`, since [CredentialSafeRedirects] follows redirects over it, one request per hop. Its
+         * connect timeout and trusted certificates are its own: [clientProperties] gives only the read timeout, and
+         * naming `trustedCertificates` there as well is refused. Null is a shared client.
+         */
+        fun buildTool(
+            source: String,
+            openApi: OpenAPI,
+            credentials: ApiCredentials,
+            tags: Set<String>? = null,
+            operationIds: Set<String>? = null,
+            nameOverride: String? = null,
+            clientProperties: OpenApiClientProperties = OpenApiClientProperties(),
+            serverVariables: Map<String, String> = emptyMap(),
+            httpClient: HttpClient?,
         ): ProgressiveTool {
             val model = buildModel(source, openApi, serverVariables)
             val tagFiltered = if (tags != null) model.filterByTags(tags) else model
@@ -230,7 +251,7 @@ class OpenApiLearner(
                 }
             }
 
-            val restClient = buildRestClient(openApi, credentials, clientProperties)
+            val restClient = buildRestClient(openApi, credentials, clientProperties, httpClient)
             // Use the model's resource grouping (respects tag filtering)
             val includedNames = filtered.allOperations.map { it.name }.toSet()
             // Pre-computing the curated name set lets `materializeTools`
@@ -289,15 +310,24 @@ class OpenApiLearner(
             openApi: OpenAPI,
             credentials: ApiCredentials,
             clientProperties: OpenApiClientProperties,
+            httpClient: HttpClient?,
         ): RestClient {
             /* Redirects are followed by CredentialSafeRedirects, not the JDK client, so the
              * credential applied below never follows a hop to another origin. */
-            val requestFactory = CredentialSafeRedirects.overJdkClient(
-                connectTimeout = clientProperties.connectTimeout,
-                readTimeout = clientProperties.readTimeout,
-                credentialQueryParameters = queryCredentialNames(openApi, credentials),
-                trustedCertificates = clientProperties.trustedCertificates,
-            )
+            val credentialQueryParameters = queryCredentialNames(openApi, credentials)
+            val requestFactory = if (httpClient == null) {
+                CredentialSafeRedirects.overJdkClient(
+                    connectTimeout = clientProperties.connectTimeout,
+                    readTimeout = clientProperties.readTimeout,
+                    credentialQueryParameters = credentialQueryParameters,
+                    trustedCertificates = clientProperties.trustedCertificates,
+                )
+            } else {
+                require(clientProperties.trustedCertificates.isNullOrBlank()) {
+                    "trustedCertificates does not apply to a client the caller supplies; set its SSLContext when building it"
+                }
+                CredentialSafeRedirects.overClient(httpClient, clientProperties.readTimeout, credentialQueryParameters)
+            }
             val builder = RestClient.builder().requestFactory(requestFactory)
             applyCredentials(builder, openApi, credentials)
             return builder.build()

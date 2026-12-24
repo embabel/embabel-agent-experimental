@@ -21,6 +21,7 @@ import com.embabel.agent.api.client.openapi.OpenApiClientProperties
 import com.embabel.agent.api.client.openapi.OpenApiLearner
 import com.embabel.agent.api.tool.progressive.ProgressiveTool
 import com.fasterxml.jackson.annotation.JsonTypeInfo
+import java.net.http.HttpClient
 import java.time.Instant
 
 /**
@@ -66,6 +67,21 @@ sealed interface LearnedApiSpec {
         nameOverride: String? = null,
         serverVariables: Map<String, String> = emptyMap(),
         clientProperties: OpenApiClientProperties = OpenApiClientProperties(),
+    ): (ApiCredentials) -> ProgressiveTool =
+        toFactory(tags, operationIds, nameOverride, serverVariables, clientProperties, httpClient = null)
+
+    /**
+     * The same, sending through [httpClient], which the caller owns and closes, as
+     * [OpenApiLearner.buildTool] and [GraphQlLearner] take it. Null is a shared client. An external `$ref` in an OpenAPI
+     * document is fetched by the parser, never through [httpClient].
+     */
+    fun toFactory(
+        tags: Set<String>? = null,
+        operationIds: Set<String>? = null,
+        nameOverride: String? = null,
+        serverVariables: Map<String, String> = emptyMap(),
+        clientProperties: OpenApiClientProperties = OpenApiClientProperties(),
+        httpClient: HttpClient?,
     ): (ApiCredentials) -> ProgressiveTool
 
     /**
@@ -92,6 +108,7 @@ sealed interface LearnedApiSpec {
             nameOverride: String?,
             serverVariables: Map<String, String>,
             clientProperties: OpenApiClientProperties,
+            httpClient: HttpClient?,
         ): (ApiCredentials) -> ProgressiveTool = { credentials ->
             // Use the ref-preserving parse so each `OpenApiOperationTool`
             // can emit `{"$ref": "#/$defs/Foo"}` markers in its output
@@ -103,6 +120,7 @@ sealed interface LearnedApiSpec {
                 source, openApi, credentials, tags, operationIds, nameOverride,
                 clientProperties = clientProperties,
                 serverVariables = serverVariables,
+                httpClient = httpClient,
             )
         }
 
@@ -136,12 +154,13 @@ sealed interface LearnedApiSpec {
             nameOverride: String?,
             serverVariables: Map<String, String>,
             clientProperties: OpenApiClientProperties,
+            httpClient: HttpClient?,
         ): (ApiCredentials) -> ProgressiveTool = { credentials ->
             // GraphQL doesn't have OpenAPI tags or operationIds —
             // ignored. Filtering by GraphQL field name is a separate
             // feature when needed.
             val effectiveName = nameOverride?.takeIf { it.isNotBlank() } ?: apiName
-            GraphQlLearner.buildTool(source, effectiveName, queryTypeName, mutationTypeName, credentials)
+            GraphQlLearner.buildTool(source, effectiveName, queryTypeName, mutationTypeName, credentials, httpClient)
         }
     }
 }
