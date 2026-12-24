@@ -16,7 +16,7 @@
         <!-- LangChain4j -->
         <langchain4j.version>1.14.0</langchain4j.version>
         <!-- OpenAI Java SDK -->
-        <openai-java.version>4.22.0</openai-java.version>
+        <openai-java.version>4.101.0</openai-java.version>
         <!-- Jsoup -->
         <jsoup.version>1.21.2</jsoup.version>
         <!-- Fail Safe plugin -->
