@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.http.MediaType
 import org.springframework.http.client.JdkClientHttpRequestFactory
 import org.springframework.web.client.RestClient
+import java.net.http.HttpClient
 
 /**
  * [ApiLearner] that learns GraphQL APIs via introspection.
@@ -39,13 +40,20 @@ import org.springframework.web.client.RestClient
  * val tool = learned.create()
  * // tool is a ProgressiveTool with queries (and mutations if present)
  * ```
+ *
+ * @param httpClient the client introspection and the tools send through, owned and closed by the caller. It must be
+ *   built with `Redirect.NEVER`, since [CredentialSafeRedirects] follows redirects over it. Null is a shared client.
  */
 class GraphQlLearner(
     private val defaultAuthRequirements: List<AuthRequirement> = listOf(AuthRequirement.None),
+    private val httpClient: HttpClient?,
 ) : ApiLearner {
 
+    @JvmOverloads
+    constructor(defaultAuthRequirements: List<AuthRequirement> = listOf(AuthRequirement.None)) : this(defaultAuthRequirements, null)
+
     override fun learn(source: String): LearnedApi {
-        val restClient = buildIntrospectionClient()
+        val restClient = buildIntrospectionClient(httpClient)
         val objectMapper = jacksonObjectMapper()
 
         val rootTypes = discoverRootTypes(source, restClient, objectMapper)
@@ -76,7 +84,7 @@ class GraphQlLearner(
             authRequirements = defaultAuthRequirements,
             spec = spec,
             factory = { credentials ->
-                buildTool(source, name, rootTypes.queryTypeName, rootTypes.mutationTypeName, credentials)
+                buildTool(source, name, rootTypes.queryTypeName, rootTypes.mutationTypeName, credentials, httpClient)
             },
         )
     }
@@ -97,16 +105,20 @@ class GraphQlLearner(
         /**
          * Build a [ProgressiveTool] from GraphQL root type info.
          * Called by both the learner and [LearnedApiSpec.GraphQl.toFactory].
+         *
+         * @param httpClient as for [GraphQlLearner]
          */
+        @JvmOverloads
         fun buildTool(
             endpoint: String,
             apiName: String,
             queryTypeName: String?,
             mutationTypeName: String?,
             credentials: ApiCredentials,
+            httpClient: HttpClient? = null,
         ): ProgressiveTool {
             val objectMapper = jacksonObjectMapper()
-            val restClient = buildApiClient(credentials)
+            val restClient = buildApiClient(credentials, httpClient)
 
             val queryTools = if (queryTypeName != null) {
                 materializeTools(endpoint, queryTypeName, GraphQlOperationTool.OperationType.QUERY, restClient, objectMapper)
@@ -150,24 +162,32 @@ class GraphQlLearner(
             }
         }
 
-        private fun buildIntrospectionClient(): RestClient {
-            /* No credential rides on introspection, so the shared redirect-following client is safe. */
+        private fun buildIntrospectionClient(httpClient: HttpClient?): RestClient {
+            /* No credential rides on introspection, so the shared redirect-following client is safe. A caller's own
+             * client leaves redirects to us, as it does for the tools. */
             return RestClient.builder()
-                .requestFactory(JdkClientHttpRequestFactory(SharedHttpClients.redirectFollowing))
+                .requestFactory(
+                    if (httpClient == null) JdkClientHttpRequestFactory(SharedHttpClients.redirectFollowing)
+                    else CredentialSafeRedirects.overClient(httpClient, readTimeout = null, credentialQueryParameters = emptySet()),
+                )
                 .build()
         }
 
-        private fun buildApiClient(credentials: ApiCredentials): RestClient {
+        private fun buildApiClient(credentials: ApiCredentials, httpClient: HttpClient?): RestClient {
             /* Redirects are followed by CredentialSafeRedirects, as for OpenAPI, so the credential
              * headers below never follow a hop to another origin. GraphQL credentials are all
              * headers, so there is no query parameter to strip. */
             val builder = RestClient.builder()
                 .requestFactory(
-                    CredentialSafeRedirects.overJdkClient(
-                        connectTimeout = null,
-                        readTimeout = null,
-                        credentialQueryParameters = emptySet(),
-                    ),
+                    if (httpClient == null) {
+                        CredentialSafeRedirects.overJdkClient(
+                            connectTimeout = null,
+                            readTimeout = null,
+                            credentialQueryParameters = emptySet(),
+                        )
+                    } else {
+                        CredentialSafeRedirects.overClient(httpClient, readTimeout = null, credentialQueryParameters = emptySet())
+                    },
                 )
 
             when (credentials) {
