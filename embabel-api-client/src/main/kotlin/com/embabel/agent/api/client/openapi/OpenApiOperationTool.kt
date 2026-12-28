@@ -19,6 +19,7 @@ import com.embabel.agent.api.client.ApiCall
 import com.embabel.agent.api.client.ApiCallError
 import com.embabel.agent.api.client.ApiCallInterceptor
 import com.embabel.agent.api.tool.Tool
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import io.swagger.v3.oas.models.Operation
@@ -37,6 +38,7 @@ import org.springframework.web.client.RestClientResponseException
 import org.springframework.web.util.UriComponentsBuilder
 import org.springframework.web.util.UriUtils
 import java.nio.charset.StandardCharsets
+import java.util.Base64
 import java.net.URI
 
 /**
@@ -110,7 +112,9 @@ class OpenApiOperationTool(
         description = operationDescription(operation),
         inputSchema = buildInputSchema(operation, componentsSchemas),
     ).let { def ->
-        var withMeta = def
+        // The HTTP method, so a caller deciding whether a failed call may be sent again can tell a
+        // read (GET, HEAD) from a write without parsing the tool's name or description.
+        var withMeta = def.withMetadata(HTTP_METHOD_KEY, httpMethod.name)
         extractOutputSchema(operation, componentsSchemas)?.let {
             withMeta = withMeta.withMetadata(OUTPUT_SCHEMA_KEY, it)
         }
@@ -140,6 +144,7 @@ class OpenApiOperationTool(
             val queryParams = resolveQueryParams(params)
             val headerParams = resolveHeaderParams(params)
             val body = resolveBody(params)
+            refuseUndeclaredBodyProperties(requestBodySchema(), body, "")
 
             val uri = buildUri(resolvedPath, queryParams)
             uriForLog = uri.toString()
@@ -197,7 +202,7 @@ class OpenApiOperationTool(
             // Google's `errors[].location`/`reason` naming the bad parameter,
             // which a 200-char cut used to slice off mid-field. Both the log
             // and the LLM-visible tool error get it, so the model can correct.
-            val errorBody = e.responseBodyAsString.take(2000)
+            val errorBody = e.getResponseBodyAsString(StandardCharsets.UTF_8).take(2000)
             val elapsed = "%,d".format(System.currentTimeMillis() - started)
             // The URL ACTUALLY CALLED, not the template it came from. `$baseUrl$path` reads
             // `/v3/projects/{projectKey}`, which makes a substitution failure and a genuinely bad
@@ -251,8 +256,7 @@ class OpenApiOperationTool(
     /** Every name the operation declares — path, query, header, and request-body properties. */
     private fun declaredParameterNames(): Set<String> {
         val declared = (operation.parameters ?: emptyList()).map { it.name }.toSet()
-        val bodyProps = operation.requestBody?.content?.values?.firstOrNull()?.schema
-            ?.deref(componentsSchemas)?.properties?.keys.orEmpty()
+        val bodyProps = requestBodySchema()?.properties?.keys.orEmpty()
         return declared + bodyProps
     }
 
@@ -282,11 +286,37 @@ class OpenApiOperationTool(
                         "'${operation.operationId ?: path}' ($httpMethod $path). " +
                         "Provided arguments: ${params.keys}",
                 )
-            out.append(UriUtils.encodePathSegment(refuseDotSegment(name, value.toString()), StandardCharsets.UTF_8))
+            out.append(
+                UriUtils.encodePathSegment(
+                    refuseDotSegment(name, refuseOffEnum("path", name, pathText(name, value)).toString()),
+                    StandardCharsets.UTF_8,
+                ),
+            )
             cursor = match.range.last + 1
         }
         out.append(UriUtils.encodePath(path.substring(cursor), StandardCharsets.UTF_8))
         return out.toString()
+    }
+
+    /*
+     * One path placeholder holds one value. A list used to reach here as its `toString()`, so a
+     * caller that binds a list-shaped argument to a path parameter sent `GET /plans/[plan_std]`
+     * (or, batched, `/plans/[a, b, c]`) and read the server's 404 as "no such plan" for every key.
+     * A list of exactly one is that one value, which is what such a caller meant; a list of more
+     * cannot be one segment, and is refused unsent rather than guessed at.
+     */
+    private fun pathText(name: String, value: Any): String {
+        val items = when (value) {
+            is Collection<*> -> value.toList()
+            is Array<*> -> value.toList()
+            else -> return value.toString()
+        }
+        val only = items.singleOrNull()
+            ?: throw IllegalArgumentException(
+                "Path parameter '$name' was given ${items.size} values, and a path segment holds one; the request was not sent",
+            )
+        return only?.toString()
+            ?: throw IllegalArgumentException("Path parameter '$name' was given a null value; the request was not sent")
     }
 
     /*
@@ -312,6 +342,88 @@ class OpenApiOperationTool(
             decoded = runCatching { UriUtils.decode(decoded, StandardCharsets.UTF_8) }.getOrNull()
         }
         return value
+    }
+
+    /**
+     * Refuses a path or query value outside the `enum` its parameter declares. A spec that lists
+     * the allowed values is stating a limit, and sending another value is a request the spec forbids.
+     * A path value is checked as the text it is written into the path as. An array query value passes when it equals a whole enum entry or when each of its items does; an
+     * `items.enum` is checked item by item.
+     */
+    private fun refuseOffEnum(location: String, name: String, value: Any?): Any? {
+        if (value == null) return null
+        val schema = operation.parameters?.firstOrNull { it.`in` == location && it.name == name }
+            ?.schema?.deref(componentsSchemas) ?: return value
+        val enum = schema.enum?.takeIf { it.isNotEmpty() }
+        val itemEnum = schema.items?.deref(componentsSchemas)?.enum?.takeIf { it.isNotEmpty() }
+        val items = (value as? Collection<*>)?.filterNotNull() ?: listOf(value)
+        val allowed = (enum == null || enum.any { enumMatches(it, value) } || items.all { v -> enum.any { enumMatches(it, v) } }) &&
+            (itemEnum == null || items.all { v -> itemEnum.any { enumMatches(it, v) } })
+        if (!allowed) {
+            throw IllegalArgumentException(
+                "${location.replaceFirstChar { it.uppercase() }} parameter '$name' is '$value', which is not one of ${enum ?: itemEnum}; the request was not sent",
+            )
+        }
+        return value
+    }
+
+    /** Compares by value: a null entry matches nothing, numbers numerically, arrays element by element. */
+    private fun enumMatches(candidate: Any?, value: Any?): Boolean {
+        val entry = if (candidate is JsonNode) objectMapper.treeToValue(candidate, Any::class.java) else candidate
+        return when {
+            entry == null || value == null -> false
+            entry is Collection<*> -> value is Collection<*> && entry.size == value.size &&
+                entry.zip(value).all { (e, v) -> enumMatches(e, v) }
+            value is Collection<*> -> false
+            entry is Number -> entry.toString().toBigDecimalOrNull()
+                ?.let { e -> value.toString().toBigDecimalOrNull()?.compareTo(e) == 0 }
+                ?: (entry.toString() == value.toString())
+            else -> entry.toString() == value.toString()
+        }
+    }
+
+    private fun requestBodySchema(): Schema<*>? = operation.requestBodyMediaSchema()?.deref(componentsSchemas)
+
+    /**
+     * Refuses a body that carries a property where its schema says `additionalProperties: false`,
+     * at any depth, or a non-object where such a closed object belongs (or an object where an array
+     * of them belongs), since a value of the wrong shape would otherwise skip the closure. Checked on the final body, after
+     * the flat and `body`-wrapper forms are merged, because either form can carry an extra property.
+     * Open schemas stay permissive.
+     */
+    private fun refuseUndeclaredBodyProperties(schema: Schema<*>?, value: Any?, at: String) {
+        bodyViolation(schema, value, at)?.let { throw IllegalArgumentException("$it; the request was not sent") }
+    }
+
+    /** How [value] breaks a closed schema under [schema], or null when it breaks none. */
+    // shortcut: closure is enforced on direct object schemas; composed schemas are not validated, so a closed body must not use allOf/oneOf/anyOf.
+    private fun bodyViolation(schema: Schema<*>?, value: Any?, at: String): String? {
+        val resolved = schema?.deref(componentsSchemas) ?: return null
+        if (value == null) return null
+        if (listOfNotNull(resolved.allOf, resolved.oneOf, resolved.anyOf).any { it.isNotEmpty() }) return null
+        val what = if (at.isEmpty()) "Request body" else "Request body property '$at'"
+        val closed = resolved.additionalProperties == false
+        return when (value) {
+            is Map<*, *> -> if (resolved.items?.deref(componentsSchemas)?.additionalProperties == false) {
+                "$what is an object where the operation's schema expects an array"
+            } else {
+                value.entries.firstNotNullOfOrNull { (key, child) ->
+                    val name = if (at.isEmpty()) "$key" else "$at.$key"
+                    val declared = resolved.properties?.get(key.toString())
+                    when {
+                        declared != null -> bodyViolation(declared, child, name)
+                        resolved.additionalProperties == false ->
+                            "Request body property '$name' is not declared by the operation's schema, which allows no other properties"
+                        else -> bodyViolation(resolved.additionalProperties as? Schema<*>, child, name)
+                    }
+                }
+            }
+            else -> if (closed) {
+                "$what is not an object where the operation's schema expects a closed object"
+            } else {
+                (value as? Collection<*>)?.withIndex()?.firstNotNullOfOrNull { (i, item) -> bodyViolation(resolved.items, item, "$at[$i]") }
+            }
+        }
     }
 
     /**
@@ -348,9 +460,7 @@ class OpenApiOperationTool(
             // before reading `.properties` to recover the target type's
             // declared body fields. Without this the request would forward
             // those fields as query params, which most APIs reject.
-            operation.requestBody?.content?.values?.firstOrNull()?.schema
-                ?.deref(componentsSchemas)
-                ?.properties?.keys?.toSet().orEmpty()
+            requestBodySchema()?.properties?.keys?.toSet().orEmpty()
         }
 
         return params
@@ -361,7 +471,7 @@ class OpenApiOperationTool(
             }
             .filter { it.value != null }
             .mapValues { entry ->
-                when (val v = entry.value) {
+                when (val v = refuseOffEnum("query", entry.key, entry.value)) {
                     is Collection<*> -> v.mapNotNull { it?.toString() }
                     else -> listOf(v.toString())
                 }
@@ -436,9 +546,7 @@ class OpenApiOperationTool(
     private fun resolveBody(params: Map<String, Any?>): Any? {
         // Same deref reasoning as `resolveQueryParams`: the body schema
         // may arrive as a bare ref under the ref-preserving parse.
-        val bodySchema = operation.requestBody?.content?.values?.firstOrNull()?.schema
-            ?.deref(componentsSchemas)
-            ?: return null
+        val bodySchema = requestBodySchema() ?: return null
 
         val bodyProps = bodySchema.properties?.keys?.toSet().orEmpty()
         val isObjectBody = (bodySchema.type == "object" || bodyProps.isNotEmpty())
@@ -514,21 +622,79 @@ class OpenApiOperationTool(
         return when (httpMethod) {
             PathItem.HttpMethod.GET -> restClient.get().uri(uri)
                 .withDeclaredHeaders()
-                .retrieve().toEntity(String::class.java)
+                .retrieve().toEntity(ByteArray::class.java).decoded()
 
             PathItem.HttpMethod.DELETE -> restClient.delete().uri(uri)
                 .withDeclaredHeaders()
-                .retrieve().toEntity(String::class.java)
+                .retrieve().toEntity(ByteArray::class.java).decoded()
 
             PathItem.HttpMethod.POST -> executeWithBody(restClient.post().uri(uri).withDeclaredHeaders(), body)
             PathItem.HttpMethod.PUT -> executeWithBody(restClient.put().uri(uri).withDeclaredHeaders(), body)
             PathItem.HttpMethod.PATCH -> executeWithBody(restClient.patch().uri(uri).withDeclaredHeaders(), body)
             PathItem.HttpMethod.TRACE -> restClient.method(HttpMethod.TRACE).uri(uri)
                 .withDeclaredHeaders()
-                .retrieve().toEntity(String::class.java)
+                .retrieve().toEntity(ByteArray::class.java).decoded()
 
             else -> throw UnsupportedOperationException("HTTP method $httpMethod not supported")
         }
+    }
+
+    /*
+     * The body decoded in the charset the response declares, or UTF-8 when it declares none.
+     * Reading it as a String lets Spring's converter fall back to ISO-8859-1 for a text type with
+     * no charset, which is what Google's Drive export sends for text/markdown and text/plain: every
+     * non-ASCII character then arrived doubled ('Â·' for '·'). JSON is UTF-8 by definition, and the
+     * text formats these APIs return are UTF-8 in practice, so UTF-8 is the honest default.
+     */
+    private fun ResponseEntity<ByteArray>.decoded(): ResponseEntity<String> {
+        val bytes = body ?: return ResponseEntity(null, headers, statusCode)
+        val type = headers.contentType
+        if (type != null && isBinary(type, bytes)) return ResponseEntity(binaryEnvelope(type, bytes), headers, statusCode)
+        return ResponseEntity(String(bytes, type?.charset ?: StandardCharsets.UTF_8), headers, statusCode)
+    }
+
+    /*
+     * A file an API hands back (a PDF, a Word document, an image) is not text in any charset, and
+     * decoding it as one destroys it. It reaches the caller as JSON naming its type and carrying the
+     * bytes in base64, so a caller that can convert the file (a document store) gets it intact, and
+     * one that cannot reads what it is instead of noise. Past MAX_BINARY_BYTES only the type and size
+     * are given, with `tooLarge`, so a very large file is said to be one rather than half-sent.
+     */
+    private fun binaryEnvelope(type: MediaType, bytes: ByteArray): String =
+        objectMapper.writeValueAsString(
+            buildMap {
+                put("contentType", "${type.type}/${type.subtype}")
+                put("bytes", bytes.size)
+                if (bytes.size > MAX_BINARY_BYTES) {
+                    put("tooLarge", true)
+                } else {
+                    put("encoding", "base64")
+                    put("base64", Base64.getEncoder().encodeToString(bytes))
+                }
+            },
+        )
+
+    /*
+     * A file is a type that names one (PDF, Office, images, audio, video, archives), or bytes that
+     * are not UTF-8 under any other type. A vendor type whose body is text, such as GitHub's raw
+     * file media type, decodes as UTF-8 and stays text.
+     */
+    private fun isBinary(type: MediaType, bytes: ByteArray): Boolean {
+        val main = type.type.lowercase()
+        val subtype = type.subtype.lowercase()
+        if (main == "text" || subtype == "json" || subtype.endsWith("+json") || subtype == "xml" || subtype.endsWith("+xml")) return false
+        if (main in FILE_TYPES || BINARY_SUBTYPES.any { subtype == it || subtype.startsWith(it) }) return true
+        return !isUtf8(bytes)
+    }
+
+    private fun isUtf8(bytes: ByteArray): Boolean = try {
+        StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes))
+        true
+    } catch (_: java.nio.charset.CharacterCodingException) {
+        false
     }
 
     private fun executeWithBody(
@@ -544,19 +710,15 @@ class OpenApiOperationTool(
                     .body(objectMapper.writeValueAsString(body))
             }
         }
-        return spec.retrieve().toEntity(String::class.java)
+        return spec.retrieve().toEntity(ByteArray::class.java).decoded()
     }
 
     // True when the operation's requestBody declares
     // `application/x-www-form-urlencoded` AND not `application/json`.
     // Conservative on purpose — JSON wins when a spec lists both, so
     // every existing pack keeps its current wire format.
-    private fun preferFormUrlEncoded(): Boolean {
-        val content = operation.requestBody?.content ?: return false
-        val keys = content.keys
-        if (keys.any { it.equals(MediaType.APPLICATION_JSON_VALUE, ignoreCase = true) }) return false
-        return keys.any { it.equals(MediaType.APPLICATION_FORM_URLENCODED_VALUE, ignoreCase = true) }
-    }
+    private fun preferFormUrlEncoded(): Boolean =
+        operation.requestBodyMediaType().equals(MediaType.APPLICATION_FORM_URLENCODED_VALUE, ignoreCase = true)
 
     // Flatten an arbitrary body graph into a `MultiValueMap<String,String>`
     // using Stripe / Rails bracket syntax: `metadata[key]=v`, `items[0][price]=p`.
@@ -594,12 +756,30 @@ class OpenApiOperationTool(
          * or a proxy in front of it might apply. */
         private const val DOT_SEGMENT_DECODE_ROUNDS = 3
 
+        /** The largest file returned whole, as base64: 20 MiB, about 27 MiB once encoded. */
+        const val MAX_BINARY_BYTES = 20 * 1024 * 1024
+
+        /* Types that are files whatever their bytes look like. */
+        private val FILE_TYPES = setOf("image", "audio", "video", "font")
+        private val BINARY_SUBTYPES = listOf(
+            "pdf", "zip", "gzip", "x-tar", "octet-stream", "msword", "vnd.ms-", "vnd.openxmlformats-officedocument",
+            "vnd.oasis.opendocument", "rtf", "epub+zip",
+        )
+
         /**
          * Metadata key for the JSON Schema string describing the tool's
          * response. Populated from the OpenAPI spec's `responses.2xx`
          * content schema when available.
          */
         const val OUTPUT_SCHEMA_KEY: String = "outputSchema"
+
+        /**
+         * Metadata key for the operation's HTTP method, upper case as the
+         * spec declares it (`GET`, `POST`, ...). Present on every operation
+         * tool, so a caller can tell a safe, idempotent read (RFC 9110
+         * section 9.2) from a write before it retries a failed call.
+         */
+        const val HTTP_METHOD_KEY: String = "httpMethod"
 
         // Metadata key for the per-source named-types JSON Schema map.
         //
@@ -849,7 +1029,7 @@ class OpenApiOperationTool(
             // Body schema may itself be a $ref node when the spec was
             // parsed via `parseSpecPreservingRefs`; deref so the property
             // expansion below still finds the referenced shape's fields.
-            operation.requestBody?.content?.values?.firstOrNull()?.schema?.let { rawSchema ->
+            operation.requestBodyMediaSchema()?.let { rawSchema ->
                 val schema = rawSchema.deref(componentsSchemas)
                 val bodyRequiredOverall = operation.requestBody?.required ?: false
                 @Suppress("UNCHECKED_CAST")
@@ -982,9 +1162,21 @@ class OpenApiOperationTool(
 }
 
 /**
- * Follow a single level of `$ref` against [componentsSchemas]. Returns
- * [this] if there's no `$ref` or the referenced name isn't in the
- * registry. Used wherever the runtime walks properties or types and
+ * The content type the request body is sent as: JSON when the operation declares it, else form
+ * encoding when declared, else the first listed. Its schema is the one the body is built and checked against.
+ */
+internal fun Operation.requestBodyMediaType(): String? = requestBody?.content?.keys?.let { keys ->
+    listOf(MediaType.APPLICATION_JSON_VALUE, MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+        .firstNotNullOfOrNull { type -> keys.firstOrNull { it.equals(type, ignoreCase = true) } }
+        ?: keys.firstOrNull()
+}
+
+internal fun Operation.requestBodyMediaSchema(): Schema<*>? = requestBodyMediaType()?.let { requestBody.content[it]?.schema }
+
+/**
+ * Follow a chain of `$ref`s against [componentsSchemas] to the schema it
+ * names. Returns the last schema reached if a `$ref` is missing from the
+ * registry or the chain loops back on itself. Used wherever the runtime walks properties or types and
  * expects a populated schema, not a bare reference (e.g. building the
  * request body, mapping property types into [Tool.Parameter]s).
  *
@@ -994,9 +1186,13 @@ class OpenApiOperationTool(
 internal fun Schema<*>.deref(
     componentsSchemas: Map<String, Schema<*>>,
 ): Schema<*> {
-    val ref = this.`$ref` ?: return this
-    val name = extractRefName(ref) ?: return this
-    return componentsSchemas[name] ?: this
+    var schema = this
+    val seen = mutableSetOf<String>()
+    while (true) {
+        val name = schema.`$ref`?.let(::extractRefName) ?: return schema
+        if (!seen.add(name)) return schema
+        schema = componentsSchemas[name] ?: return schema
+    }
 }
 
 internal fun extractRefName(ref: String): String? {

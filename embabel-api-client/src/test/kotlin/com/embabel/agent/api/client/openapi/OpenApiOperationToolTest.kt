@@ -84,6 +84,18 @@ class OpenApiOperationToolTest {
         }
 
         @Test
+        fun `carries the operation's HTTP method in its definition metadata`() {
+            val restClient = RestClient.builder().baseUrl("https://api.example.com").build()
+            fun methodOf(method: PathItem.HttpMethod) = OpenApiOperationTool(
+                "https://api.example.com", "/pets", method, Operation().apply { operationId = "pets" }, restClient,
+            ).definition.metadata[OpenApiOperationTool.HTTP_METHOD_KEY]
+            assertEquals("GET", methodOf(PathItem.HttpMethod.GET))
+            assertEquals("HEAD", methodOf(PathItem.HttpMethod.HEAD))
+            assertEquals("POST", methodOf(PathItem.HttpMethod.POST))
+            assertEquals("DELETE", methodOf(PathItem.HttpMethod.DELETE))
+        }
+
+        @Test
         fun `uses operationId when available`() {
             val op = Operation().apply { operationId = "listPets" }
             assertEquals(
@@ -543,6 +555,80 @@ class OpenApiOperationToolTest {
 
             val result = tool.call("")
             assertIsText(result, """{"sold": 5}""")
+            server.verify()
+        }
+
+        @Test
+        fun `a text body with no charset is read as UTF-8, not ISO-8859-1`() {
+            // Google Drive's export answers text/markdown with no charset; read as a String,
+            // Spring fell back to ISO-8859-1 and '·' arrived as 'Â·'.
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/files/f1/export",
+                operation = Operation().apply { operationId = "files.export" },
+            )
+            server.expect(requestTo("https://api.example.com/files/f1/export"))
+                .andRespond(withSuccess("1 Dec 2026 · @Lynda — naïve café".toByteArray(Charsets.UTF_8), MediaType.parseMediaType("text/markdown")))
+
+            assertIsText(tool.call(""), "1 Dec 2026 · @Lynda — naïve café")
+            server.verify()
+        }
+
+        @Test
+        fun `a file comes back whole, as base64 under its type`() {
+            val bytes = byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2D, 0xE2.toByte(), 0xE3.toByte(), 0x00, 0xFF.toByte())
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/files/f1",
+                operation = Operation().apply { operationId = "files.get" },
+            )
+            server.expect(requestTo("https://api.example.com/files/f1"))
+                .andRespond(withSuccess(bytes, MediaType.APPLICATION_PDF))
+
+            val result = tool.call("")
+            assertTrue(result is Tool.Result.Text)
+            val reply = ObjectMapper().readTree((result as Tool.Result.Text).content)
+            assertEquals("application/pdf", reply["contentType"].asText())
+            assertEquals(bytes.size, reply["bytes"].asInt())
+            assertEquals("base64", reply["encoding"].asText())
+            assertArrayEquals(bytes, java.util.Base64.getDecoder().decode(reply["base64"].asText()))
+            server.verify()
+        }
+
+        @Test
+        fun `JSON and XML are still read as text`() {
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/feed",
+                operation = Operation().apply { operationId = "feed" },
+            )
+            server.expect(requestTo("https://api.example.com/feed"))
+                .andRespond(withSuccess("<feed>é</feed>".toByteArray(Charsets.UTF_8), MediaType.parseMediaType("application/atom+xml")))
+
+            assertIsText(tool.call(""), "<feed>é</feed>")
+            server.verify()
+        }
+
+        @Test
+        fun `a vendor type that carries text stays text`() {
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/raw",
+                operation = Operation().apply { operationId = "raw" },
+            )
+            server.expect(requestTo("https://api.example.com/raw"))
+                .andRespond(withSuccess("# README — café".toByteArray(Charsets.UTF_8), MediaType.parseMediaType("application/vnd.github.raw")))
+
+            assertIsText(tool.call(""), "# README — café")
+            server.verify()
+        }
+
+        @Test
+        fun `a declared charset is honoured`() {
+            val (tool, server) = createToolWithMock(
+                PathItem.HttpMethod.GET, "/legacy",
+                operation = Operation().apply { operationId = "legacy" },
+            )
+            server.expect(requestTo("https://api.example.com/legacy"))
+                .andRespond(withSuccess("café".toByteArray(Charsets.ISO_8859_1), MediaType.parseMediaType("text/plain;charset=ISO-8859-1")))
+
+            assertIsText(tool.call(""), "café")
             server.verify()
         }
 

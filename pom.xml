@@ -5,17 +5,17 @@
     <parent>
         <groupId>com.embabel.build</groupId>
         <artifactId>embabel-build-parent</artifactId>
-        <version>2.0.3</version>
+        <version>2.0.6</version>
     </parent>
     
     <groupId>com.embabel.agent</groupId>
     <artifactId>embabel-agent-experimental</artifactId>
-    <version>1.5.4-SNAPSHOT</version>
+    <version>1.5.5-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <properties>
-        <embabel-agent.version>1.5.3</embabel-agent.version>
-        <embabel-common.version>2.0.4</embabel-common.version>
+        <embabel-agent.version>1.5.6</embabel-agent.version>
+        <embabel-common.version>2.0.7</embabel-common.version>
         <victools.version>5.0.0</victools.version>
     </properties>
     <name>Embabel Example Agent Experimental</name>
@@ -25,6 +25,13 @@
     <!-- Embabel Common BOM -->
     <dependencyManagement>
         <dependencies>
+            <!-- GHSA-xxph-c9ww-hj94: pin patched Guava until the upstream BOM manages it. -->
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>33.7.2-jre</version>
+            </dependency>
+
             <!-- Embabel Agent BOM -->
             <dependency>
                 <groupId>com.embabel.agent</groupId>
