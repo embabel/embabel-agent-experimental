@@ -14,8 +14,8 @@
     <packaging>pom</packaging>
 
     <properties>
-        <embabel-agent.version>1.5.4</embabel-agent.version>
-        <embabel-common.version>2.0.5</embabel-common.version>
+        <embabel-agent.version>1.5.6</embabel-agent.version>
+        <embabel-common.version>2.0.7</embabel-common.version>
         <victools.version>5.0.0</victools.version>
     </properties>
     <name>Embabel Example Agent Experimental</name>
